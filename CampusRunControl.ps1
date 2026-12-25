@@ -6,6 +6,8 @@ Add-Type -AssemblyName System.Drawing
 Add-Type 'using System;using System.Runtime.InteropServices;public class CampusWindowVisible{[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int command);}' 
 $actions=Join-Path $PSScriptRoot 'CampusRunActions.ps1'
 $script:jobs=New-Object System.Collections.ArrayList
+$script:jobSeq=0
+$script:latestControlSeq=0
 $form=New-Object System.Windows.Forms.Form
 $form.Text='支付宝校园跑'
 $form.ClientSize=New-Object System.Drawing.Size(560,550)
@@ -231,8 +233,10 @@ function OpenIriun {
  Start-Process 'https://iriun.com/'
  $status.Text='已打开 Iriun 官网。请安装 Windows 端和手机端，然后连接手机摄像头。'
 }
+function Test-IsCurrentJobResult([int]$JobSeq,[int]$LatestControlSeq){return ($JobSeq -ge $LatestControlSeq)}
 function LaunchAction([string]$name){
- if($name -eq 'RecoverAlipay' -and @($script:jobs | Where-Object {$_.CampusAction -notin @('Status','Watch') -and $_.State -in @('Running','NotStarted')}).Count){
+ $isControl=$name -in @('Start','Stop','RecoverAlipay')
+ if($name -eq 'RecoverAlipay' -and @($script:jobs | Where-Object {$_.Phase -eq 'Control' -and $_.State -in @('Running','NotStarted')}).Count){
   $status.Text='请先等待当前操作结束。完成后可点击黑屏重开。'
   return
  }
@@ -246,10 +250,19 @@ function LaunchAction([string]$name){
   } catch {[System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'路线配置错误')|Out-Null;return}
  }
 
- if($name -in @('Start','Stop','RecoverAlipay')){
-  foreach($job in @($script:jobs)){if($job.CampusAction -in @('Start','Watch')){Stop-Job $job -ErrorAction SilentlyContinue;Remove-Job $job -Force -ErrorAction SilentlyContinue;[void]$script:jobs.Remove($job)}}
+ $script:jobSeq++
+ $mySeq=$script:jobSeq
+ if($isControl){
+  $script:latestControlSeq=$mySeq
+  # Stop and retire ALL previous jobs (including old Status/Watch) so none can overwrite the new recovery's state.
+  foreach($job in @($script:jobs)){
+   $job.Phase='Retired'
+   Stop-Job $job -ErrorAction SilentlyContinue
+   Remove-Job $job -Force -ErrorAction SilentlyContinue
+   [void]$script:jobs.Remove($job)
+  }
  }
- if($name -in @('Start','Stop','RecoverAlipay')){$start.Enabled=$false;$stop.Enabled=$false}
+ if($isControl){$start.Enabled=$false;$stop.Enabled=$false}
  # -FilePath runs the file contents as a scriptblock, losing PSScriptRoot in Windows PowerShell 5.1.
  # Invoke the actual file inside the job so helper paths resolve against its own directory.
  $job=Start-Job -ScriptBlock {
@@ -257,6 +270,8 @@ function LaunchAction([string]$name){
   & $entryPath -Action $actionName
  } -ArgumentList $actions,$name
  $job | Add-Member NoteProperty CampusAction $name
+ $job | Add-Member NoteProperty Seq $mySeq
+ $job | Add-Member NoteProperty Phase $(if($isControl){'Control'}else{$name})
  [void]$script:jobs.Add($job)
 }
 $start=New-Object System.Windows.Forms.Button
@@ -291,11 +306,20 @@ $timer=New-Object System.Windows.Forms.Timer
 $timer.Interval=500
 $timer.Add_Tick({
  foreach($job in @($script:jobs)){
+  $accept=($job.Phase -ne 'Retired') -and (Test-IsCurrentJobResult $job.Seq $script:latestControlSeq)
   foreach($result in @(Receive-Job $job -ErrorAction SilentlyContinue)){
-   if($result.Message){$status.Text=$result.Message;if($result.State -eq 'Running'){$start.Enabled=$false;$stop.Enabled=$true;if($job.CampusAction -eq 'Status'){LaunchAction 'Watch'}elseif($job.CampusAction -in @('Start','RecoverAlipay')){$job.CampusAction='Watch'}}elseif($result.State -eq 'Starting'){$start.Enabled=$false;$stop.Enabled=$false}else{$start.Enabled=$true;$stop.Enabled=$true}}
+   if($result.Message -and $accept){
+    $status.Text=$result.Message
+    if($result.State -eq 'Running'){
+     $start.Enabled=$false;$stop.Enabled=$true
+     if($job.CampusAction -eq 'Status'){$job.Phase='Retired';LaunchAction 'Watch'}
+     elseif($job.CampusAction -in @('Start','RecoverAlipay')){$job.Phase='Watching'}
+    }elseif($result.State -eq 'Starting'){$start.Enabled=$false;$stop.Enabled=$false}
+    else{$start.Enabled=$true;$stop.Enabled=$true}
+   }
   }
   if($job.State -in @('Completed','Failed','Stopped')){
-   if($job.State -eq 'Failed'){$status.Text='控制任务失败，请关闭并重开此窗口。';$start.Enabled=$true;$stop.Enabled=$true}
+   if($job.State -eq 'Failed' -and $accept){$status.Text='控制任务失败，请关闭并重开此窗口。';$start.Enabled=$true;$stop.Enabled=$true}
    Remove-Job $job -Force -ErrorAction SilentlyContinue
    [void]$script:jobs.Remove($job)
   }
@@ -309,6 +333,7 @@ $form.Add_FormClosing({
 })
 if($SmokeTest){
  try {
+  if(-not (Test-IsCurrentJobResult 5 5) -or (Test-IsCurrentJobResult 4 5) -or -not (Test-IsCurrentJobResult 6 5)){throw '后台任务序号防旧覆盖检查失败。'}
   if($PSVersionTable.PSEdition -eq 'Desktop'){
    InitializeRouteMap
    $mapSmoke=New-Object CampusRouteMap

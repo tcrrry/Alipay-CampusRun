@@ -1,7 +1,7 @@
 ﻿param([string]$PackagePath,[switch]$NoAdb,[switch]$NonInteractive,[string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $desktop = [Environment]::GetFolderPath('DesktopDirectory')
-if($OutputDirectory){$desktop=$OutputDirectory}
+if($OutputDirectory){$desktop=$OutputDirectory;[void][IO.Directory]::CreateDirectory($desktop)}
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $report = Join-Path ([IO.Path]::GetTempPath()) ("CampusRun-Diagnostic-$stamp")
 [void][IO.Directory]::CreateDirectory($report)
@@ -13,7 +13,13 @@ function Save-Report([string]$Name,$Lines){
  $body = $Lines | Out-String -Width 250
  if($env:USERPROFILE){$body = $body -replace [regex]::Escape($env:USERPROFILE),'<USERPROFILE>'}
  $body = $body -replace '(?i)([A-Z]:\\Users\\)[^\\\r\n]+(?=\\)','$1<USER>'
- $body = $body -replace '(?im)^.*(?:authorization:|bearer\s|cookie:|access[_-]?token|refresh[_-]?token|password=|手机号).*$','<已隐藏可能敏感的日志行>'
+ $body = $body -replace '(?im)^.*(?:authorization:|bearer\s|cookie:|access[_-]?token|refresh[_-]?token|session[_-]?token|password=|passwd=|手机号|account\s*=\s*[\w.-]+@).*$','<已隐藏可能敏感的日志行>'
+ # Value-level masking keeps diagnostic context while hiding phone numbers, Alipay UIDs, emails and precise coordinates.
+ $body = $body -replace '(?<!\d)1[3-9]\d{9}(?!\d)','<手机号已隐藏>'
+ $body = $body -replace '(?<!\d)2088\d{12,}(?!\d)','<用户ID已隐藏>'
+ $body = $body -replace '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}','<邮箱已隐藏>'
+ $body = $body -replace '(?i)\b(lat|latitude|lon|lng|longitude)\s*[=:]\s*-?\d+(?:\.\d+)?','$1=<坐标已隐藏>'
+ $body = $body -replace '(?<![\d.])-?\d{1,2}\.\d{4,}\s*[,，]\s*-?\d{1,3}\.\d{4,}(?![\d.])','<坐标对已隐藏>'
  [IO.File]::WriteAllText((Join-Path $report $Name),$body,$utf8)
 }
 function Section([string]$Name,[scriptblock]$Read){
@@ -197,6 +203,52 @@ if(!$NoAdb){
    Invoke-DiagnosticAdb @('-s',$device,'logcat','-d','-t','1800','-v','threadtime','-s','EGL_emulation:E','OpenGLRenderer:E','SurfaceFlinger:E','ActivityManager:I') |
     Where-Object {$_ -match 'EGL_BAD|0x3003|drawRenderNode|buffer.*alloc|surface.*fail|com\.eg\.android\.AlipayGphone.*(?:died|crash)|(?:died|crash).*com\.eg\.android\.AlipayGphone'} |
     Select-Object -Last 60
+  }
+  Section '09-anr-exit.txt' {
+   '=== ANR 与进程退出相关 ActivityManager 日志 ==='
+   Invoke-DiagnosticAdb @('-s',$device,'logcat','-d','-t','4000','-v','threadtime','-s','ActivityManager:I','ActivityManager:E','ActivityManager:W') |
+    Where-Object {$_ -match 'ANR in|am_anr|Force stopping com\.eg\.android\.AlipayGphone|Killing .*com\.eg\.android\.AlipayGphone|Process com\.eg\.android\.AlipayGphone.*(?:died|killed|crash)|Start proc .*com\.eg\.android\.AlipayGphone'} |
+    Select-Object -Last 120
+   '=== ApplicationExitInfo (dumpsys activity exit-info) ==='
+   Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','activity','exit-info',$package) | Select-Object -First 220
+   '=== DropBox data_app_anr 摘要（尾部） ==='
+   Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','dropbox','--print','data_app_anr') | Select-Object -Last 120
+  }
+  Section '10-foreground-window-display.txt' {
+   '=== 支付宝 PID 与进程状态 ==='
+   $pids=@(Invoke-DiagnosticAdb @('-s',$device,'shell','pidof',$package))
+   $pids
+   Invoke-DiagnosticAdb @('-s',$device,'shell','ps','-A','-o','PID,PPID,STAT,ETIME,ARGS') | Where-Object {$_ -match [regex]::Escape($package)}
+   '=== 前台 Resumed Activity 与当前焦点 ==='
+   Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','activity','activities') |
+    Where-Object {$_ -match 'topResumedActivity|mResumedActivity|ResumedActivity|mCurrentFocus|mFocusedApp'} | Select-Object -First 40
+   '=== 支付宝窗口可见性（含上下文行） ==='
+   $win=@(Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','window','windows'))
+   for($i=0;$i -lt $win.Count;$i++){
+    if($win[$i] -match [regex]::Escape($package)){
+     for($j=[Math]::Max(0,$i);$j -lt [Math]::Min($i+4,$win.Count);$j++){
+      if($win[$j] -match 'Window\{|isVisible=|mViewVisibility|mRelayoutCalled|mDrawState|relayout|mCurrentFocus'){$win[$j]}
+     }
+    }
+   }
+   '=== 显示电源与屏幕状态 ==='
+   Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','power') |
+    Where-Object {$_ -match 'mWakefulness|mWakefulnessChanging|mScreenOn|Display Power|mHoldingDisplaySuspendBlocker'} | Select-Object -First 20
+   Invoke-DiagnosticAdb @('-s',$device,'shell','dumpsys','display') |
+    Where-Object {$_ -match 'mScreenState|DisplayDeviceInfo|state=ON|state=OFF'} | Select-Object -First 20
+   '=== Android 开机与本次启动信息 ==='
+   Invoke-DiagnosticAdb @('-s',$device,'shell','getprop','sys.boot_completed')
+   Invoke-DiagnosticAdb @('-s',$device,'shell','cat','/proc/uptime')
+  }
+  Section '11-alipay-module-runtime.txt' {
+   '=== CadenceDiagnostic 模块日志（最近 250 行，已脱敏） ==='
+   Invoke-DiagnosticAdb @('-s',$device,'logcat','-d','-t','2500','-v','threadtime','-s','CadenceDiagnostic:I') | Select-Object -Last 250
+   '=== 当前支付宝主进程 main 日志（尾部 250 行，已脱敏） ==='
+   $mainPid=(Invoke-DiagnosticAdb @('-s',$device,'shell','pidof',$package) | Select-Object -First 1)
+   if("$mainPid".Trim() -match '^\d+$'){
+    Invoke-DiagnosticAdb @('-s',$device,'logcat','-d','--pid',"$mainPid".Trim(),'-t','400','-v','threadtime') |
+     Where-Object {$_ -notmatch '(?i)(password|token|cookie|authorization|latitude|longitude| lat=| lon=)'} | Select-Object -Last 250
+   }else{'当前无支付宝主进程 PID。'}
   }
  }
  }finally{
